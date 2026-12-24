@@ -1,0 +1,5 @@
+# Bundle patch consumed by DSH when this package is added to a profile.
+- insert:
+    - id: dsh-api-cost
+      name: dsh-api-cost
+      config: {}

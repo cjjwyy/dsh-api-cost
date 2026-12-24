@@ -1,0 +1,57 @@
+{
+  "name": "dsh-api-cost",
+  "version": "0.1.1",
+  "description": "DeepSeek Harness plugin: official OpenCode Go pricing and subscription quota in the composer dock.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cjjwyy/dsh-api-cost.git"
+  },
+  "homepage": "https://github.com/cjjwyy/dsh-api-cost#readme",
+  "bugs": {
+    "url": "https://github.com/cjjwyy/dsh-api-cost/issues"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "client.js",
+    "cordis.patch.yml",
+    "index.js",
+    "lib",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "opencode-go",
+    "cost"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "zod": "3.25.76"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  }
+}
