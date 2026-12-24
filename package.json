@@ -1,7 +1,7 @@
 {
   "name": "dsh-api-cost",
-  "version": "0.1.1",
-  "description": "DeepSeek Harness plugin: official OpenCode Go pricing and subscription quota in the composer dock.",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness plugin: official Go pricing plus DSH pi-ai catalog estimates for other providers, with subscription quota in the composer dock.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cjjwyy/dsh-api-cost.git"
@@ -20,15 +20,19 @@
   "files": [
     "client.js",
     "cordis.patch.yml",
+    "docs",
     "index.js",
     "lib",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "opencode-go",
+    "multi-provider",
+    "token-pricing",
     "cost"
   ],
   "license": "MIT",

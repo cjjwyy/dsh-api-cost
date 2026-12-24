@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  calculateBucket, calculateTotal, formatQuota, formatUsd, matchesWindow, multiplierAt,
-  normalizePricing, quotaUsed, windowQuota,
+  DEFAULT_GO_ROUTES, buildRoutes, calculateBucket, calculateTotal, formatQuota, formatUsd,
+  matchesWindow, multiplierAt, normalizeGoRoutes, normalizePricing, quotaUsed, resolveModel,
+  windowQuota,
 } from '../lib/pricing.js'
 
 const RAW = {
@@ -135,4 +136,63 @@ test('formatting is stable for tiny and large USD amounts', () => {
   assert.equal(formatQuota(0.4), '$0.40')
   assert.equal(formatQuota(0.0012), '$0.0012')
   assert.equal(formatQuota(20), '$20')
+})
+
+test('tiered rates use per-response prompt size and refuse ambiguous aggregates', () => {
+  const model = {
+    input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1.2, multipliers: [],
+    tiers: [{ inputTokensAbove: 1000, input: 2, output: 3, cacheRead: 0.2, cacheWrite: 2.4 }],
+  }
+  const tokens = { inputTokens: 600, outputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 100, hour: 0 }
+  const base = calculateBucket(model, { ...tokens, minPromptTokens: 700, maxPromptTokens: 1000 })
+  assert.equal(base.tier, null)
+  assert.ok(Math.abs(base.amount - 0.00095) < 1e-12)
+  const high = calculateBucket(model, { ...tokens, minPromptTokens: 1001, maxPromptTokens: 1001 })
+  assert.equal(high.tier, 1000)
+  assert.ok(Math.abs(high.amount - 0.0018) < 1e-12)
+  assert.equal(calculateBucket(model, { ...tokens, minPromptTokens: 1000, maxPromptTokens: 1001 }).reason, 'tier_ambiguous')
+  assert.equal(calculateBucket(model, { ...tokens, minPromptTokens: 1200, maxPromptTokens: 1100 }).reason, 'invalid_usage')
+  assert.equal(calculateBucket(model, { ...tokens, minPromptTokens: 900 }).reason, 'invalid_usage')
+  assert.equal(calculateBucket(model, { ...tokens, responses: 1 }).tier, null)
+  assert.equal(calculateBucket(model, { ...tokens, inputTokens: 700, responses: 1 }).tier, 1000)
+  assert.equal(calculateBucket(model, { ...tokens, inputTokens: 700, responses: 2 }).reason, 'tier_ambiguous')
+  assert.equal(calculateBucket(model, { ...tokens, inputTokens: 500, responses: 2 }).tier, null)
+  assert.equal(calculateBucket(model, { ...tokens, inputTokens: '600' }).reason, 'invalid_usage')
+  assert.equal(calculateBucket({ input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, { ...tokens, inputTokens: -1 }).reason, 'invalid_usage')
+  assert.equal(calculateBucket({ input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, { ...tokens, inputTokens: '600' }).reason, 'invalid_usage')
+  assert.equal(calculateBucket({ input: 1, output: 2, cacheRead: 0, cacheWrite: 0, multipliers: [{ when: {}, factor: 1.5 }] }, { ...tokens, hour: undefined }).reason, 'invalid_usage')
+})
+
+test('routes price catalog providers, Go aliases, and custom Go routes', () => {
+  const routes = buildRoutes({ 'opencode-go': {}, 'opencode-go-new': { apiKeyEnv: 'GO_KEY' }, custom: { apiKeyEnv: 'CUSTOM_KEY' } })
+  assert.equal(routes.openai, 'openai')
+  assert.equal(routes['opencode-go-new'], 'opencode-go')
+  assert.equal(routes.custom, 'opencode-go')
+  assert.equal(routes.unlisted, undefined)
+  assert.equal(DEFAULT_GO_ROUTES['opencode-go-new'].apiKeyEnv, 'OPENCODE_GO_NEW_API_KEY')
+  assert.equal(normalizeGoRoutes({ custom: { apiKeyEnv: 'BAD KEY' } })['opencode-go'].apiKeyEnv, 'OPENCODE_GO_API_KEY')
+  const models = normalizePricing(RAW).models
+  const pricing = {
+    routes,
+    providers: {
+      openai: { models: { 'gpt-test': { input: 1, output: 10, cacheRead: 0.25, cacheWrite: 1.25, multipliers: [] } } },
+      'opencode-go': { models },
+    },
+  }
+  assert.equal(resolveModel(pricing, 'opencode-go-new', 'deepseek-v4.1-flash').input, 0.15)
+  assert.equal(resolveModel(pricing, 'openai', 'missing'), undefined)
+  const token = (provider, model, hour = Date.UTC(2026, 11, 24, 12)) => ({
+    provider, model, hour, inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+  })
+  const total = calculateTotal(pricing, [
+    token('openai', 'gpt-test'),
+    token('opencode-go-new', 'deepseek-v4.1-flash'),
+    token('custom', 'deepseek-v4.1-flash'),
+    token('anthropic', 'missing-model'),
+    token('unknown', 'whatever'),
+  ])
+  assert.ok(Math.abs(total.amount - 1.3) < 1e-12)
+  assert.equal(total.unpricedBuckets, 2)
+  assert.equal(total.byModel['anthropic/missing-model'].reason, 'missing_model')
+  assert.equal(total.byModel['unknown/whatever'].reason, 'unsupported_provider')
 })

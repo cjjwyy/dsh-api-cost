@@ -103,24 +103,88 @@ window.__ModuleLoader__.load({
     function bucketCost(model, bucket) {
       if (!model) return { amount: null, reason: 'missing_model' }
       if (model.conditional) return { amount: null, reason: 'conditional_pricing' }
+      const tokens = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+        .map((field) => bucket[field] ?? 0)
+      if (tokens.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0)) {
+        return { amount: null, reason: 'invalid_usage' }
+      }
+      const tiers = Array.isArray(model.tiers) ? model.tiers : []
+      let rates = model
+      let tier = null
+      if (tiers.length > 0) {
+        const promptTokens = tokens[0] + tokens[2] + tokens[3]
+        const tierIndex = (value) => {
+          let index = -1
+          for (let i = 0; i < tiers.length; i += 1) {
+            if (value > tiers[i].inputTokensAbove) index = i
+          }
+          return index
+        }
+        let index
+        const min = bucket.minPromptTokens
+        const max = bucket.maxPromptTokens
+        const validRange = typeof min === 'number' && Number.isFinite(min) && min >= 0
+          && typeof max === 'number' && Number.isFinite(max) && max >= min
+        if (validRange) {
+          const low = tierIndex(min)
+          const high = tierIndex(max)
+          if (low !== high) return { amount: null, reason: 'tier_ambiguous' }
+          index = high
+        } else if (min !== undefined && min !== null || max !== undefined && max !== null) {
+          return { amount: null, reason: 'invalid_usage' }
+        } else if ((bucket.responses ?? 1) === 1) {
+          index = tierIndex(promptTokens)
+        } else if (promptTokens <= tiers[0].inputTokensAbove) {
+          index = -1
+        } else {
+          return { amount: null, reason: 'tier_ambiguous' }
+        }
+        if (index >= 0) {
+          rates = tiers[index]
+          tier = tiers[index].inputTokensAbove
+        }
+      }
       const needs = [
-        ['input', 'inputTokens', model.input],
-        ['output', 'outputTokens', model.output],
-        ['cacheRead', 'cacheReadTokens', model.cacheRead],
-        ['cacheWrite', 'cacheWriteTokens', model.cacheWrite],
+        ['input', 'inputTokens', rates.input],
+        ['output', 'outputTokens', rates.output],
+        ['cacheRead', 'cacheReadTokens', rates.cacheRead],
+        ['cacheWrite', 'cacheWriteTokens', rates.cacheWrite],
       ]
       let amount = 0
-      for (const [label, field, price] of needs) {
-        const tokens = bucket[field] || 0
-        if (tokens === 0) continue
+      for (let index = 0; index < needs.length; index += 1) {
+        const [label, , price] = needs[index]
+        const count = tokens[index]
+        if (count === 0) continue
         if (price === null || price === undefined) return { amount: null, reason: `unpriced_${label}` }
-        amount += tokens * price
+        amount += count * price
       }
-      const factor = multiplierAt(model.multipliers, bucket.hour)
-      return { amount: amount * factor / 1e6, factor }
+      const multipliers = Array.isArray(model.multipliers) ? model.multipliers : []
+      if (multipliers.length > 0 && (typeof bucket.hour !== 'number' || !Number.isFinite(bucket.hour) || bucket.hour < 0)) {
+        return { amount: null, reason: 'invalid_usage' }
+      }
+      const factor = multiplierAt(multipliers, bucket.hour)
+      return { amount: amount * factor / 1e6, factor, tier }
     }
 
-    function summarize(models, buckets) {
+    function isGoProvider(pricing, provider) {
+      if (pricing && pricing.routes && Object.hasOwn(pricing.routes, provider)) return pricing.routes[provider] === 'opencode-go'
+      return provider === 'opencode-go' || provider === 'opencode-go-new'
+    }
+
+    function resolveModel(pricing, provider, modelId) {
+      let owner
+      if (pricing && pricing.routes && Object.hasOwn(pricing.routes, provider)) owner = pricing.routes[provider]
+      else if (provider === 'opencode-go') owner = 'opencode-go'
+      if (!owner) return undefined
+      const aliases = pricing && pricing.routeModels && Object.hasOwn(pricing.routeModels, provider) ? pricing.routeModels[provider] : null
+      const alias = aliases && Object.hasOwn(aliases, modelId) ? aliases[modelId] : undefined
+      const resolvedId = alias ?? modelId
+      const providerData = pricing && pricing.providers && Object.hasOwn(pricing.providers, owner) ? pricing.providers[owner] : null
+      if (providerData) return providerData.models && Object.hasOwn(providerData.models, resolvedId) ? providerData.models[resolvedId] : undefined
+      return owner === 'opencode-go' && pricing && pricing.models && Object.hasOwn(pricing.models, resolvedId) ? pricing.models[resolvedId] : undefined
+    }
+
+    function summarize(pricing, buckets) {
       const groups = new Map()
       for (const bucket of buckets || []) {
         const key = `${bucket.provider}/${bucket.model}`
@@ -130,12 +194,14 @@ window.__ModuleLoader__.load({
             key,
             provider: bucket.provider,
             model: bucket.model,
-            info: models && models[bucket.model],
+            owner: pricing && pricing.routes ? pricing.routes[bucket.provider] : undefined,
+            info: resolveModel(pricing, bucket.provider, bucket.model),
             amount: 0,
             priced: 0,
             unpriced: 0,
             reasons: new Set(),
             factors: new Set(),
+            tiers: new Set(),
             inputTokens: 0,
             outputTokens: 0,
             cacheReadTokens: 0,
@@ -149,9 +215,9 @@ window.__ModuleLoader__.load({
         row.cacheReadTokens += bucket.cacheReadTokens || 0
         row.cacheWriteTokens += bucket.cacheWriteTokens || 0
         row.responses += bucket.responses || 0
-        const priced = bucket.provider === 'opencode-go'
+        const priced = row.info
           ? bucketCost(row.info, bucket)
-          : { amount: null, reason: 'unsupported_provider' }
+          : { amount: null, reason: row.owner ? 'missing_model' : 'unsupported_provider' }
         if (priced.amount === null) {
           row.unpriced += 1
           row.reasons.add(priced.reason)
@@ -159,6 +225,7 @@ window.__ModuleLoader__.load({
           row.amount += priced.amount
           row.priced += 1
           if (priced.factor !== 1) row.factors.add(priced.factor)
+          if (Array.isArray(row.info.tiers) && row.info.tiers.length > 0) row.tiers.add(priced.tier)
         }
       }
       const rows = Array.from(groups.values())
@@ -180,12 +247,12 @@ window.__ModuleLoader__.load({
       return { rows, amount, pricedBuckets, unpricedBuckets, priced, unpriced, responses }
     }
 
-    function latestQuotaModelId(projection) {
+    function latestQuotaModelId(projection, pricing) {
       if (!projection) return null
-      if (projection.last && projection.last.provider === 'opencode-go') return projection.last.model
+      if (projection.last && isGoProvider(pricing, projection.last.provider)) return projection.last.model
       let latest = null
       for (const bucket of projection.buckets || []) {
-        if (!bucket || bucket.provider !== 'opencode-go') continue
+        if (!bucket || !isGoProvider(pricing, bucket.provider)) continue
         if (!latest || bucket.hour > latest.hour) latest = bucket
       }
       return latest ? latest.model : null
@@ -258,10 +325,13 @@ window.__ModuleLoader__.load({
     }
 
     function unpricedMessage(reason, provider) {
-      if (provider !== 'opencode-go') return '目前只按 OpenCode Go 的官方牌价计价'
+      if (reason === 'unsupported_provider') return `未识别供应商 ${provider} 的价目路由，未计入总价`
       if (reason === 'conditional_pricing') return '该模型含条件定价，未自动估算'
-      if (reason === 'missing_model') return '官方价目中没有这个模型'
-      if (typeof reason === 'string' && reason.startsWith('unpriced_')) return '官方价目缺少该 token 类型的单价'
+      if (reason === 'missing_model') return '对应官方目录中没有这个模型'
+      if (reason === 'tier_ambiguous') return '同一时段的多次响应跨越了阶梯阈值，聚合 token 不足以精确分档'
+      if (reason === 'invalid_usage') return '该时段的 token 用量记录不完整，无法分档计价'
+      if (reason === 'not_published') return '官方目录未公布输入、输出或缓存单价'
+      if (typeof reason === 'string' && reason.startsWith('unpriced_')) return '目录缺少该 token 类型的单价'
       return '暂不可计价'
     }
 
@@ -355,7 +425,7 @@ window.__ModuleLoader__.load({
       const info = planInfo(plan)
       const hasQuota = quotaModel && typeof quotaModel.monthlyUsage?.[plan] === 'number'
       let note
-      if (!quotaBasisName) note = '本次对话尚无 OpenCode Go 响应，无法确定额度换算基准；这里仅显示官方已用比例。'
+      if (!quotaBasisName) note = '本次对话尚无 OpenCode Go 响应，无法确定额度换算基准；这里仅显示该套餐的官方已用比例。'
       else if (!hasQuota) note = `官方未公布 ${quotaBasisName} 在 ${info.label} 下的月度额度，这里仅显示官方已用比例。`
       else note = `折合金额按最近使用的 ${quotaBasisName} 在 ${info.label} 下的官方额度换算；已用百分比来自官方账户。`
       return h(React.Fragment, null,
@@ -372,23 +442,42 @@ window.__ModuleLoader__.load({
       const name = known && known.name && known.name !== row.model ? known.name : row.model
       const hasAmount = row.priced > 0
       const amount = hasAmount ? `${row.unpriced > 0 ? '≥' : ''}${formatUsd(row.amount)}` : '未计价'
-      const support = row.info || row.provider === 'opencode-go'
+      const isGo = row.owner ? row.owner === 'opencode-go' : isGoProvider(null, row.provider)
       const tokenBits = [`输入 ${formatTokens(row.inputTokens)}`, `输出 ${formatTokens(row.outputTokens)}`, `缓存读 ${formatTokens(row.cacheReadTokens)}`]
       if (row.cacheWriteTokens > 0) tokenBits.push(`缓存写 ${formatTokens(row.cacheWriteTokens)}`)
       tokenBits.push(`${row.responses} 次响应`)
       let rateText = ''
       if (known && hasAmount && !known.conditional) {
-        const bits = [`输入 ${formatRate(known.input)}`, `输出 ${formatRate(known.output)}`]
-        if (row.cacheReadTokens > 0 || known.cacheRead !== null) bits.push(`缓存读 ${formatRate(known.cacheRead)}`)
-        if (row.cacheWriteTokens > 0) bits.push(`缓存写 ${formatRate(known.cacheWrite)}`)
-        rateText = `官方单价 / 百万 tokens · ${bits.join(' · ')}`
+        const hasTiers = Array.isArray(known.tiers) && known.tiers.length > 0
+        if (!hasTiers || row.tiers.size === 1) {
+          let rates = known
+          let label = isGo ? '官方单价 / 百万 tokens' : '目录单价 / 百万 tokens'
+          if (hasTiers) {
+            const [threshold] = Array.from(row.tiers)
+            if (threshold !== null) {
+              rates = known.tiers.find((item) => item.inputTokensAbove === threshold) || known
+              label = `阶梯单价（输入 > ${formatTokens(threshold)}）/ 百万 tokens`
+            } else {
+              label = '基础档单价 / 百万 tokens'
+            }
+          }
+          const bits = [`输入 ${formatRate(rates.input)}`, `输出 ${formatRate(rates.output)}`]
+          if (row.cacheReadTokens > 0 || rates.cacheRead !== null) bits.push(`缓存读 ${formatRate(rates.cacheRead)}`)
+          if (row.cacheWriteTokens > 0) bits.push(`缓存写 ${formatRate(rates.cacheWrite)}`)
+          rateText = `${label} · ${bits.join(' · ')}`
+        } else if (hasTiers) {
+          const hit = Array.from(row.tiers).filter((threshold) => threshold !== null).sort((a, b) => a - b)
+          rateText = hit.length > 0
+            ? `按每次响应的输入 token 分档计价 · 已命中 ${hit.map((threshold) => `> ${formatTokens(threshold)}`).join('、')} 档`
+            : '按每次响应的输入 token 分档计价 · 本时段均为基础档'
+        }
       }
       const factors = Array.from(row.factors).filter((factor) => factor !== 1)
       return h('div', { className: `dac-model ${hasAmount ? '' : 'dac-model-unpriced'}` },
         h('div', { className: 'dac-model-head' },
           h('div', { className: 'dac-model-name-wrap' },
             h('div', { className: 'dac-model-name' }, name),
-            h('div', { className: 'dac-model-id' }, row.provider === 'opencode-go' ? row.model : `${row.provider} / ${row.model}`)),
+            h('div', { className: 'dac-model-id' }, isGo ? row.model : `${row.provider} / ${row.model}`)),
           h('div', { className: 'dac-model-amount' }, amount)),
         h('div', { className: 'dac-model-tokens' }, tokenBits.join(' · ')),
         rateText ? h('div', { className: 'dac-model-rate' }, rateText) : null,
@@ -400,14 +489,13 @@ window.__ModuleLoader__.load({
 
     function DetailPanel({
       snapshot, projection, plan, setPlan, loading, error, onRefresh, onClose,
-      titleId, closeRef, triggerRef, summary, meterTitle,
+      titleId, closeRef, panelRef, anchor, summary,
     }) {
-      const models = (snapshot && snapshot.pricing && snapshot.pricing.models) || {}
-      const pricingReady = Object.keys(models).length > 0
+      const pricing = snapshot && snapshot.pricing
+      const models = (pricing && pricing.models) || {}
+      const providers = (pricing && pricing.providers) || {}
+      const pricingReady = Object.keys(providers).length > 0 || Object.keys(models).length > 0
       const requests = projection ? projection.requests : null
-      const handleBackdrop = (event) => {
-        if (event.target === event.currentTarget) onClose()
-      }
       const rows = summary.rows
       let amount = '…'
       if (projection) {
@@ -419,17 +507,25 @@ window.__ModuleLoader__.load({
       let badgeText = '官方价目'
       if (!snapshot && loading) { badgeClass = 'loading'; badgeText = '读取中' }
       else if (!pricingReady) { badgeClass = 'danger'; badgeText = '价目不可用' }
-      else if (snapshot.pricing.stale) { badgeClass = 'warn'; badgeText = '沿用官方缓存' }
+      else if (pricing.stale) {
+        badgeClass = 'warn'
+        badgeText = providers['opencode-go'] && providers['opencode-go'].kind === 'catalog-fallback'
+          ? '官方目录回退' : '沿用官方缓存'
+      }
       const alerts = []
-      if (error) alerts.push(snapshot ? '刷新失败，正在显示上次获取的数据。' : '暂时未能连接计费数据接口，费用与订阅额度均未显示。')
+      if (error) alerts.push(snapshot ? '刷新失败，正在显示上次获取的数据。' : '暂时未能连接计费数据接口，费用估算与订阅额度暂不可用。')
       if (snapshot && !pricingReady) alerts.push('尚未取得官方价目，费用估算暂不可用。')
-      else if (snapshot && snapshot.pricing.stale) alerts.push('本次官方价目刷新失败，正在沿用上次缓存，价格可能不是最新。')
-      if (requests > 0 && summary.unpricedBuckets > 0) alerts.push(`${summary.unpricedBuckets} 个计费时段缺少可用官方单价，总价仅汇总已计价部分。`)
-      const quotaModelId = latestQuotaModelId(projection)
-      const quotaModel = quotaModelId ? models[quotaModelId] : null
+      else if (snapshot && pricing.stale) {
+        alerts.push(providers['opencode-go'] && providers['opencode-go'].kind === 'catalog-fallback'
+          ? 'Go 实时官方价目暂不可用，已回退到随 DSH 附带的官方模型目录快照。'
+          : '本次官方价目刷新失败，正在沿用上次缓存，价格可能不是最新。')
+      }
+      if (requests > 0 && summary.unpricedBuckets > 0) alerts.push(`${summary.unpricedBuckets} 个计费时段缺少可用单价或分档信息，总价仅汇总已计价部分。`)
+      const quotaModelId = latestQuotaModelId(projection, pricing)
+      const quotaModel = quotaModelId ? resolveModel(pricing, 'opencode-go', quotaModelId) : null
       const quotaBasisName = quotaModelId ? ((quotaModel && quotaModel.name) || quotaModelId) : null
-      const fetchedAt = snapshot && snapshot.pricing && snapshot.pricing.fetchedAt
-      const priceTime = fetchedAt ? `价目获取于 ${clockTime(fetchedAt)}` : '尚未取得价目'
+      const fetchedAt = pricing && pricing.fetchedAt
+      const priceTime = fetchedAt ? `价目更新于 ${clockTime(fetchedAt)}` : '尚未取得价目'
       const sections = []
 
       sections.push(h('div', { className: 'dac-hero', key: 'hero' },
@@ -438,7 +534,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dac-total', 'data-dsh-api-cost': 'total' }, amount),
           h('div', { className: 'dac-hero-meta' },
             projection
-              ? (requests === 0 ? '尚无模型响应，下一条消息开始累计' : `${requests} 次模型响应 · 按每条响应发生时的倍率计算`)
+              ? (requests === 0 ? '尚无模型响应，下一条消息开始累计' : `${requests} 次模型响应 · 按每条响应发生时的官方牌价计算`)
               : '正在读取本次对话的模型用量…')),
         h('div', { className: `dac-badge dac-badge-${badgeClass}` },
           h('span', { className: 'dac-badge-dot', 'aria-hidden': 'true' }),
@@ -463,7 +559,7 @@ window.__ModuleLoader__.load({
 
       sections.push(h('section', { className: 'dac-section', key: 'usage' },
         h('div', { className: 'dac-section-head' },
-          h('h3', { className: 'dac-section-title' }, planInfo(plan).subscription ? `${planInfo(plan).label} 订阅额度` : '计费方式'),
+          h('h3', { className: 'dac-section-title' }, planInfo(plan).subscription ? `OpenCode Go · ${planInfo(plan).label} 额度` : '计费方式'),
           planInfo(plan).subscription
             ? h('span', { className: 'dac-section-meta' }, '官方账户用量')
             : h('span', { className: 'dac-section-meta' }, '按实际 token')),
@@ -482,27 +578,31 @@ window.__ModuleLoader__.load({
           h('h3', { className: 'dac-section-title' }, '计费明细'),
           requests !== null ? h('span', { className: 'dac-section-meta' }, `${requests} 次响应`) : null),
         breakdownBody,
-        h('p', { className: 'dac-disclaimer' }, '按官方牌价估算，不含积分抵扣或额外折扣；实际扣费以 OpenCode 账单为准。')))
+        h('p', { className: 'dac-disclaimer' }, 'Go 按实时官方牌价与倍率、其他供应商按随 DSH 附带的官方目录牌价估算；不含积分、赠金或套餐抵扣，实际扣费以各供应商账单为准。')))
 
       return createPortal(h('div', {
-        className: 'dac-backdrop',
-        onMouseDown: handleBackdrop,
-        'data-dsh-api-cost': 'backdrop',
+        className: 'dac-layer',
+        'data-dsh-api-cost': 'layer',
       }, h('div', {
+        ref: panelRef,
         id: `${titleId}-dialog`,
         className: 'dac-panel',
         role: 'dialog',
-        'aria-modal': 'true',
+        'aria-modal': 'false',
         'aria-labelledby': titleId,
         'data-dsh-api-cost': 'panel',
-        onMouseDown: (event) => event.stopPropagation(),
+        style: {
+          left: `${anchor.left}px`,
+          bottom: `${anchor.bottom}px`,
+          width: `${anchor.width}px`,
+          maxHeight: `${anchor.maxHeight}px`,
+        },
       },
       h('header', { className: 'dac-head' },
         h('div', { className: 'dac-brand' },
-          h('div', { className: 'dac-brand-mark', 'aria-hidden': 'true' }, '$'),
           h('div', { className: 'dac-brand-copy' },
-            h('h2', { className: 'dac-title', id: titleId }, '本轮对话费用'),
-            h('div', { className: 'dac-subtitle' }, 'OpenCode Go · 官方牌价与订阅用量'))),
+            h('h2', { className: 'dac-title', id: titleId }, '费用与额度'),
+            h('div', { className: 'dac-subtitle' }, '本轮对话 · 官方价目与订阅用量'))),
         h('div', { className: 'dac-actions' },
           h('button', {
             type: 'button',
@@ -523,7 +623,7 @@ window.__ModuleLoader__.load({
       h('div', { className: 'dac-body' }, sections),
       h('footer', { className: 'dac-foot' },
         h('div', { className: 'dac-sources' },
-          h('a', { href: PRICE_SOURCE, target: '_blank', rel: 'noopener noreferrer' }, '官方价目', h(Icon, { name: 'external', size: 11 })),
+          h('a', { href: PRICE_SOURCE, target: '_blank', rel: 'noopener noreferrer' }, 'Go 官方价目', h(Icon, { name: 'external', size: 11 })),
           h('span', { className: 'dac-sep', 'aria-hidden': 'true' }, '·'),
           h('a', { href: DOCS_SOURCE, target: '_blank', rel: 'noopener noreferrer' }, '套餐计费说明', h(Icon, { name: 'external', size: 11 }))),
         h('span', { className: 'dac-price-time' }, priceTime)))), document.body)
@@ -536,8 +636,10 @@ window.__ModuleLoader__.load({
       const [reloadSeq, setReloadSeq] = useState(0)
       const [state, setState] = useState({ data: null, loading: true, error: null })
       const [open, setOpen] = useState(false)
+      const [anchor, setAnchor] = useState(null)
       const triggerRef = useRef(null)
       const closeRef = useRef(null)
+      const panelRef = useRef(null)
       const forceNext = useRef(false)
       const titleId = useId()
       const requests = projection ? projection.requests : -1
@@ -591,6 +693,44 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => {
+        if (!open) {
+          setAnchor(null)
+          return undefined
+        }
+        const updateAnchor = () => {
+          const trigger = triggerRef.current
+          if (!trigger) return
+          const rect = trigger.getBoundingClientRect()
+          const viewportWidth = window.innerWidth
+          const viewportHeight = window.innerHeight
+          const margin = viewportWidth <= 520 ? 8 : 12
+          const gap = 10
+          const width = Math.round(Math.min(432, viewportWidth - margin * 2))
+          const bottom = Math.max(margin, Math.round(viewportHeight - rect.top + gap))
+          const maxHeight = Math.max(160, Math.min(720, viewportHeight - bottom - margin))
+          const left = Math.round(Math.max(margin, Math.min(rect.right - width, viewportWidth - width - margin)))
+          const next = { left, bottom, width, maxHeight }
+          setAnchor((previous) => previous
+            && previous.left === next.left && previous.bottom === next.bottom
+            && previous.width === next.width && previous.maxHeight === next.maxHeight ? previous : next)
+        }
+        updateAnchor()
+        const trigger = triggerRef.current
+        const observer = typeof ResizeObserver === 'function' && trigger ? new ResizeObserver(updateAnchor) : null
+        if (observer && trigger) observer.observe(trigger)
+        window.addEventListener('resize', updateAnchor)
+        window.addEventListener('scroll', updateAnchor, true)
+        const viewport = window.visualViewport
+        if (viewport) viewport.addEventListener('resize', updateAnchor)
+        return () => {
+          if (observer) observer.disconnect()
+          window.removeEventListener('resize', updateAnchor)
+          window.removeEventListener('scroll', updateAnchor, true)
+          if (viewport) viewport.removeEventListener('resize', updateAnchor)
+        }
+      }, [open])
+
+      useEffect(() => {
         if (!open) return undefined
         const onKeyDown = (event) => {
           if (event.key === 'Escape') {
@@ -600,23 +740,34 @@ window.__ModuleLoader__.load({
           }
         }
         window.addEventListener('keydown', onKeyDown, true)
+        const onPointerDown = (event) => {
+          const target = event.target
+          if (panelRef.current && panelRef.current.contains(target)) return
+          if (triggerRef.current && triggerRef.current.contains(target)) return
+          close()
+        }
+        document.addEventListener('pointerdown', onPointerDown, true)
         const focusTimer = window.setTimeout(() => {
           if (closeRef.current && typeof closeRef.current.focus === 'function') closeRef.current.focus()
         }, 0)
         return () => {
           window.clearTimeout(focusTimer)
           window.removeEventListener('keydown', onKeyDown, true)
+          document.removeEventListener('pointerdown', onPointerDown, true)
         }
       }, [open, close])
 
       const snapshot = state.data
-      const models = (snapshot && snapshot.pricing && snapshot.pricing.models) || {}
+      const pricing = snapshot && snapshot.pricing
       const buckets = projection ? projection.buckets : []
-      const summary = summarize(models, buckets)
+      const summary = summarize(pricing, buckets)
       const usage = snapshot && snapshot.usage
       const subscription = plan !== 'api'
-      const quotaModelId = latestQuotaModelId(projection)
-      const quotaModel = quotaModelId ? models[quotaModelId] : null
+      const hasGoUsage = buckets.some((bucket) => isGoProvider(pricing, bucket.provider))
+        || Boolean(!pricing && projection && projection.last && isGoProvider(null, projection.last.provider))
+      const showsUsage = subscription && hasGoUsage
+      const quotaModelId = latestQuotaModelId(projection, pricing)
+      const quotaModel = quotaModelId ? resolveModel(pricing, 'opencode-go', quotaModelId) : null
 
       let costText
       if (!projection) costText = '费用 …'
@@ -625,7 +776,7 @@ window.__ModuleLoader__.load({
       else if (summary.pricedBuckets > 0) costText = `${summary.unpricedBuckets > 0 ? '≥' : '≈'}${formatUsd(summary.amount)}`
       else costText = '费用 --'
       let usageText = ''
-      if (subscription) {
+      if (showsUsage) {
         if (!snapshot && state.loading) usageText = '5h …'
         else if (!usage) usageText = '5h --'
         else if (usage.status === 'ok' && usage.windows && usage.windows.rolling) {
@@ -641,7 +792,7 @@ window.__ModuleLoader__.load({
         else usageText = '5h --'
       }
       let title = '查看本轮对话的 API 费用与订阅额度'
-      if (snapshot && usage && usage.status === 'ok' && subscription && projection) {
+      if (snapshot && usage && usage.status === 'ok' && showsUsage && projection) {
         const info = quotaUsed(quotaModel, plan, 'rolling', usage.windows.rolling.percent)
         if (projection.requests > 0) title = `本轮对话 API 费用估算：${costText}。`
         else title = '本轮对话尚未产生模型响应。'
@@ -649,7 +800,7 @@ window.__ModuleLoader__.load({
           ? `${planInfo(plan).label} 5 小时滚动额度已用折合 ${formatQuota(info.used)}，额度 ${formatQuota(info.quota)}。`
           : `${planInfo(plan).label} 5 小时额度已用 ${formatPercent(usage.windows.rolling.percent)}。`
       } else {
-        title = `${costText}${subscription ? `；${usageText}` : ''}。点击查看官方计费与订阅用量。`
+        title = `${costText}${showsUsage ? `；${usageText}` : ''}。点击查看${subscription ? '官方计费与订阅用量' : '官方价目与费用明细'}。`
       }
       if (open) title = '本轮对话 API 费用与订阅额度详情'
 
@@ -667,8 +818,8 @@ window.__ModuleLoader__.load({
           onClick: () => setOpen((value) => !value),
         }, h('span', { className: 'dac-trigger-text' },
           h('span', { className: 'dac-trigger-cost' }, costText),
-          subscription ? h('span', { className: 'dac-trigger-sub' }, ` · ${usageText}`) : null)),
-        open && typeof document !== 'undefined' && createPortal
+          showsUsage ? h('span', { className: 'dac-trigger-sub' }, ` · ${usageText}`) : null)),
+        open && anchor && typeof document !== 'undefined' && createPortal
           ? h(DetailPanel, {
             snapshot,
             projection,
@@ -680,9 +831,9 @@ window.__ModuleLoader__.load({
             onClose: close,
             titleId,
             closeRef,
-            triggerRef,
+            panelRef,
+            anchor,
             summary,
-            meterTitle: title,
           })
           : null)
     }
@@ -695,278 +846,586 @@ window.__ModuleLoader__.load({
         align-items: center;
         max-width: 100%;
         min-width: 0;
+        height: 26px;
         margin: 0;
-        padding: 4px 7px;
+        padding: 0 7px;
         border: 0;
-        border-radius: 7px;
-        background: transparent;
-        color: inherit;
+        border-radius: 8px;
+        background: rgba(38, 49, 72, .05);
+        color: #61666b;
         font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 20px;
         font-variant-numeric: tabular-nums;
-        line-height: 1.35;
         white-space: nowrap;
         cursor: pointer;
-        opacity: .86;
-        transition: background-color .15s ease, opacity .15s ease;
+        transition: background-color .12s ease, color .12s ease;
       }
-      .dac-trigger:hover {
-        opacity: 1;
-        background: color-mix(in srgb, currentColor 9%, transparent);
+      .dac-trigger:hover,
+      .dac-trigger[aria-expanded="true"] {
+        background: rgba(38, 49, 72, .09);
+        color: #0f1115;
       }
-      .dac-trigger:active { background: color-mix(in srgb, currentColor 14%, transparent); }
-      .dac-trigger:focus-visible { outline: 2px solid #79dfb8; outline-offset: 2px; opacity: 1; }
+      .dac-trigger:active { background: rgba(38, 49, 72, .12); }
+      .dac-trigger:focus-visible { outline: 2px solid #4176e6; outline-offset: 2px; }
       .dac-trigger-text { overflow: hidden; text-overflow: ellipsis; }
       .dac-trigger-cost { white-space: nowrap; }
-      .dac-backdrop {
+
+      .dac-layer {
         position: fixed;
         inset: 0;
         z-index: 2147483000;
-        display: flex;
-        align-items: flex-end;
-        justify-content: center;
-        box-sizing: border-box;
-        padding: 22px 12px 76px;
-        background: rgba(4, 7, 6, .54);
-        -webkit-backdrop-filter: blur(3px);
-        backdrop-filter: blur(3px);
-        font-family: inherit;
-        color: #edf2ef;
+        pointer-events: none;
+        color: #0f1115;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+        font-size: 13px;
+        line-height: 20px;
         text-align: left;
+        -webkit-font-smoothing: antialiased;
       }
       .dac-panel, .dac-panel * { box-sizing: border-box; }
       .dac-panel {
-        position: relative;
-        width: min(462px, calc(100vw - 24px));
-        max-height: calc(100vh - 98px);
-        max-height: calc(100dvh - 98px);
-        overflow: hidden;
+        position: absolute;
+        pointer-events: auto;
         display: flex;
         flex-direction: column;
-        border: 1px solid rgba(161, 183, 172, .18);
-        border-radius: 18px;
-        background:
-          radial-gradient(120% 80% at 100% 0%, rgba(84, 186, 144, .10), transparent 52%),
-          #171b19;
-        color: #edf2ef;
-        box-shadow: 0 24px 70px rgba(0, 0, 0, .52), 0 4px 18px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .035);
-        animation: dac-rise .18s cubic-bezier(.2, .75, .3, 1);
-        font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
+        overflow: hidden;
+        border: 0;
+        border-radius: 16px;
+        background: rgba(252, 253, 254, .94);
+        -webkit-backdrop-filter: blur(40px) saturate(1.5);
+        backdrop-filter: blur(40px) saturate(1.5);
+        color: #0f1115;
+        box-shadow: rgba(0, 0, 0, .08) 0 0 0 .5px, rgba(0, 0, 0, .04) 0 3px 8px 0, rgba(0, 0, 0, .08) 0 12px 32px 0;
+        font-family: inherit;
         font-size: 13px;
-        line-height: 1.45;
-        -webkit-font-smoothing: antialiased;
+        line-height: 20px;
+        font-weight: 400;
+        letter-spacing: normal;
+        text-align: left;
+        transform-origin: bottom right;
+        animation: dac-pop .16s cubic-bezier(.2, .75, .3, 1);
       }
-      @keyframes dac-rise {
-        from { opacity: 0; transform: translateY(10px) scale(.985); }
+      @keyframes dac-pop {
+        from { opacity: 0; transform: translateY(4px) scale(.985); }
         to { opacity: 1; transform: translateY(0) scale(1); }
       }
       .dac-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 14px;
-        padding: 18px 19px 13px 21px;
+        gap: 12px;
         flex: none;
+        padding: 12px 10px 8px 16px;
       }
-      .dac-brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
-      .dac-brand-mark {
-        width: 35px;
-        height: 35px;
-        flex: none;
-        display: grid;
-        place-items: center;
-        border-radius: 11px;
-        background: linear-gradient(145deg, #8be9c4, #4ebc99);
-        color: #0e2a20;
-        font: 750 19px/1 "Segoe UI", sans-serif;
-        box-shadow: 0 4px 14px rgba(81, 203, 160, .18), inset 0 1px 0 rgba(255, 255, 255, .35);
-      }
+      .dac-brand { min-width: 0; }
       .dac-brand-copy { min-width: 0; }
-      .dac-title { margin: 0; padding: 0; color: #f4f7f5; font-size: 16px; line-height: 1.3; font-weight: 650; letter-spacing: .01em; }
-      .dac-subtitle { margin-top: 2px; color: #8e9c96; font-size: 11.5px; letter-spacing: .015em; }
-      .dac-actions { display: flex; align-items: center; gap: 4px; flex: none; }
-      .dac-icon-button {
-        width: 32px;
-        height: 32px;
+      .dac-title {
+        margin: 0;
         padding: 0;
+        color: #0f1115;
+        font-size: 14px;
+        line-height: 22px;
+        font-weight: 600;
+        letter-spacing: normal;
+      }
+      .dac-subtitle {
+        margin-top: 1px;
+        color: #6c7179;
+        font-size: 12px;
+        line-height: 18px;
+        font-weight: 400;
+      }
+      .dac-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+      .dac-icon-button {
         display: grid;
         place-items: center;
+        width: 28px;
+        height: 28px;
+        padding: 0;
         border: 0;
-        border-radius: 9px;
+        border-radius: 8px;
         background: transparent;
-        color: #94a59e;
+        color: #6c7179;
+        font: inherit;
         cursor: pointer;
-        transition: background-color .15s ease, color .15s ease;
+        transition: background-color .12s ease, color .12s ease;
       }
-      .dac-icon-button:hover:not(:disabled) { background: rgba(255, 255, 255, .07); color: #eef5f1; }
-      .dac-icon-button:focus-visible { outline: 2px solid #79dfb8; outline-offset: 1px; }
-      .dac-icon-button:disabled { cursor: default; opacity: .75; }
+      .dac-icon-button:hover:not(:disabled) { background: rgba(38, 49, 72, .07); color: #0f1115; }
+      .dac-icon-button:active:not(:disabled) { background: rgba(38, 49, 72, .11); }
+      .dac-icon-button:focus-visible { outline: 2px solid #4176e6; outline-offset: -2px; }
+      .dac-icon-button:disabled { cursor: default; opacity: .55; }
       .dac-rotate { display: grid; animation: dac-spin .9s linear infinite; }
       @keyframes dac-spin { to { transform: rotate(360deg); } }
-      .dac-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 21px 4px; scrollbar-width: thin; scrollbar-color: #3d4a45 transparent; }
-      .dac-body::-webkit-scrollbar { width: 6px; }
-      .dac-body::-webkit-scrollbar-thumb { background: #3d4a45; border-radius: 99px; }
-      .dac-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px 0 17px; }
+      .dac-body {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        padding: 0 16px 2px;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(38, 49, 72, .22) transparent;
+      }
+      .dac-body::-webkit-scrollbar { width: 8px; }
+      .dac-body::-webkit-scrollbar-thumb {
+        border: 2px solid transparent;
+        border-radius: 99px;
+        background: rgba(38, 49, 72, .2);
+        background-clip: padding-box;
+      }
+      .dac-hero {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 6px 0 12px;
+      }
       .dac-hero-copy { min-width: 0; }
-      .dac-eyebrow { color: #8fa29a; font-size: 11.5px; font-weight: 550; letter-spacing: .05em; }
+      .dac-eyebrow {
+        color: #61666b;
+        font-size: 12px;
+        line-height: 18px;
+        font-weight: 500;
+        letter-spacing: normal;
+      }
       .dac-total {
-        margin: 4px 0 5px;
-        color: #f4fbf7;
-        font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
-        font-size: 36px;
-        line-height: 1.16;
+        margin: 1px 0 2px;
+        color: #0f1115;
+        font-family: inherit;
+        font-size: 26px;
+        line-height: 32px;
         font-weight: 600;
-        letter-spacing: -.035em;
+        letter-spacing: -.02em;
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
-      .dac-hero-meta { color: #91a099; font-size: 11.5px; line-height: 1.5; }
+      .dac-hero-meta { color: #6c7179; font-size: 12px; line-height: 1.5; }
       .dac-badge {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
         flex: none;
-        margin-top: 21px;
-        padding: 4px 9px;
-        border: 1px solid rgba(132, 222, 187, .16);
-        border-radius: 99px;
-        background: rgba(103, 204, 164, .075);
-        color: #9fe4c7;
-        font-size: 11px;
-        font-weight: 550;
+        margin-top: 2px;
+        padding: 1px 7px;
+        border: 0;
+        border-radius: 6px;
+        background: rgba(38, 49, 72, .06);
+        color: #61666b;
+        font-size: 11.5px;
+        line-height: 18px;
+        font-weight: 500;
         white-space: nowrap;
       }
-      .dac-badge-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 2px rgba(124, 224, 186, .12); }
-      .dac-badge-warn { color: #e8c588; border-color: rgba(232, 197, 136, .18); background: rgba(232, 197, 136, .07); }
-      .dac-badge-danger { color: #ff9f9f; border-color: rgba(255, 132, 132, .18); background: rgba(255, 132, 132, .07); }
-      .dac-badge-loading { color: #a5b5ae; background: rgba(165, 181, 174, .07); }
-      .dac-badge-loading .dac-badge-dot { animation: dac-pulse 1s ease-in-out infinite alternate; }
-      @keyframes dac-pulse { from { opacity: .3; } to { opacity: 1; } }
+      .dac-badge-dot { width: 5px; height: 5px; border-radius: 50%; background: #4176e6; }
+      .dac-badge-warn { color: #805315; background: rgba(188, 120, 24, .1); }
+      .dac-badge-warn .dac-badge-dot { background: #c88024; }
+      .dac-badge-danger { color: #ad3535; background: rgba(205, 60, 60, .09); }
+      .dac-badge-danger .dac-badge-dot { background: #d55555; }
+      .dac-badge-loading { color: #61666b; }
+      .dac-badge-loading .dac-badge-dot { background: #6c7179; animation: dac-pulse 1s ease-in-out infinite alternate; }
+      @keyframes dac-pulse { from { opacity: .35; } to { opacity: 1; } }
+
       .dac-plans {
         display: flex;
-        gap: 3px;
-        padding: 3px;
-        margin-bottom: 16px;
-        border: 1px solid rgba(155, 177, 167, .09);
-        border-radius: 11px;
-        background: #0f1311;
+        gap: 2px;
+        margin: 0 0 12px;
+        padding: 2px;
+        border: 0;
+        border-radius: 10px;
+        background: rgba(38, 49, 72, .06);
       }
       .dac-plan {
         flex: 1 1 0;
         min-width: 0;
-        padding: 6px 5px;
-        border: 1px solid transparent;
+        height: 28px;
+        padding: 0 4px;
+        border: 0;
         border-radius: 8px;
         background: transparent;
-        color: #899890;
+        color: #61666b;
         font: inherit;
-        font-size: 12px;
-        font-weight: 550;
-        line-height: 1.4;
+        font-size: 12.5px;
+        line-height: 28px;
+        font-weight: 500;
         white-space: nowrap;
         cursor: pointer;
-        transition: color .15s ease, background-color .15s ease, border-color .15s ease;
+        transition: color .12s ease, background-color .12s ease, box-shadow .12s ease;
       }
-      .dac-plan:hover { color: #dce8e1; background: rgba(255, 255, 255, .035); }
-      .dac-plan:focus-visible { outline: 2px solid #79dfb8; outline-offset: 1px; }
+      .dac-plan:hover { color: #0f1115; background: rgba(38, 49, 72, .035); }
+      .dac-plan:focus-visible { outline: 2px solid #4176e6; outline-offset: -1px; }
       .dac-plan-active, .dac-plan-active:hover {
-        color: #b7f0d8;
-        border-color: rgba(124, 222, 185, .14);
-        background: #23332d;
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035), 0 2px 6px rgba(0, 0, 0, .18);
+        color: #0f1115;
+        background: #fff;
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(15, 17, 21, .1), 0 0 0 .5px rgba(15, 17, 21, .06);
       }
-      .dac-alerts { display: grid; gap: 7px; margin-bottom: 14px; }
+
+      .dac-alerts { display: grid; gap: 6px; margin-bottom: 12px; }
       .dac-alert {
         display: flex;
         align-items: flex-start;
-        gap: 8px;
+        gap: 7px;
         padding: 8px 10px;
-        border: 1px solid rgba(232, 184, 116, .17);
+        border: 0;
         border-radius: 10px;
-        background: rgba(220, 162, 82, .075);
-        color: #e5c793;
+        background: rgba(188, 120, 24, .09);
+        color: #805315;
+        font-size: 12px;
+        line-height: 1.55;
+      }
+      .dac-alert svg { flex: none; margin-top: 2px; color: #9a651d; }
+
+      .dac-section {
+        margin: 0 0 12px;
+        padding: 0 0 10px;
+        border-bottom: 1px solid rgba(15, 17, 21, .075);
+      }
+      .dac-section:last-child { margin-bottom: 0; padding-bottom: 2px; border-bottom: 0; }
+      .dac-section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 6px;
+      }
+      .dac-section-title {
+        margin: 0;
+        padding: 0;
+        color: #61666b;
+        font-size: 12px;
+        line-height: 20px;
+        font-weight: 600;
+        letter-spacing: normal;
+      }
+      .dac-section-meta { color: #6c7179; font-size: 11.5px; line-height: 20px; white-space: nowrap; }
+
+      .dac-payg-note {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        padding: 9px 10px;
+        border: 0;
+        border-radius: 10px;
+        background: rgba(38, 49, 72, .045);
+        color: #61666b;
+        font-size: 12px;
+        line-height: 1.55;
+      }
+      .dac-payg-note svg { flex: none; margin-top: 2px; color: #6c7179; }
+      .dac-loading-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 0 4px;
+        color: #61666b;
+        font-size: 12.5px;
+      }
+      .dac-spinner {
+        width: 12px;
+        height: 12px;
+        flex: none;
+        border: 1.5px solid rgba(38, 49, 72, .16);
+        border-top-color: #4176e6;
+        border-radius: 50%;
+        animation: dac-spin .8s linear infinite;
+      }
+      .dac-usage-error {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        padding: 9px 10px;
+        border: 0;
+        border-radius: 10px;
+        background: rgba(188, 120, 24, .09);
+        color: #805315;
+        font-size: 12px;
+        line-height: 1.55;
+      }
+      .dac-usage-error svg { flex: none; margin-top: 2px; color: #9a651d; }
+
+      .dac-usage-grid, .dac-usage-pair { display: contents; }
+      .dac-usage-card {
+        --dac-accent: #4176e6;
+        min-width: 0;
+        padding: 9px 0 10px;
+        border: 0;
+        border-top: 1px solid rgba(15, 17, 21, .06);
+        border-radius: 0;
+        background: none;
+      }
+      .dac-usage-rolling { padding-top: 2px; border-top: 0; background: none; }
+      .dac-usage-monthly { padding-bottom: 3px; }
+      .dac-usage-card.dac-tone-warn { --dac-accent: #d18a2a; }
+      .dac-usage-card.dac-tone-danger { --dac-accent: #d55555; }
+      .dac-usage-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+      .dac-usage-label { color: #0f1115; font-size: 13px; line-height: 20px; font-weight: 400; }
+      .dac-usage-rolling .dac-usage-label { color: #0f1115; font-weight: 500; }
+      .dac-usage-percent {
+        color: #0f1115;
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 20px;
+        font-weight: 600;
+        letter-spacing: normal;
+        font-variant-numeric: tabular-nums;
+      }
+      .dac-tone-warn .dac-usage-percent { color: #8c5917; }
+      .dac-tone-danger .dac-usage-percent { color: #ad3535; }
+      .dac-progress {
+        height: 4px;
+        margin: 5px 0 6px;
+        overflow: hidden;
+        border-radius: 99px;
+        background: rgba(38, 49, 72, .08);
+      }
+      .dac-usage-rolling .dac-progress { height: 4px; margin: 5px 0 6px; }
+      .dac-progress-fill {
+        height: 100%;
+        min-width: 0;
+        border-radius: inherit;
+        background: var(--dac-accent);
+        box-shadow: none;
+        transition: width .3s ease;
+      }
+      .dac-usage-foot {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 1px 8px;
+        color: #6c7179;
+        font-size: 12px;
+        line-height: 18px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dac-usage-rolling .dac-usage-foot { font-size: 12px; }
+      .dac-usage-money { color: #61666b; }
+      .dac-usage-money b { display: inline; margin: 0; color: #0f1115; font-weight: 600; }
+      .dac-reset { color: #6c7179; white-space: nowrap; }
+      .dac-quota-note {
+        margin: 7px 0 0;
+        color: #6c7179;
         font-size: 11.5px;
         line-height: 1.55;
       }
-      .dac-alert svg { flex: none; margin-top: 1px; }
-      .dac-section { padding: 0 0 15px; margin-bottom: 15px; border-bottom: 1px solid rgba(153, 178, 167, .105); }
-      .dac-section:last-child { border-bottom: 0; margin-bottom: 0; padding-bottom: 4px; }
-      .dac-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
-      .dac-section-title { margin: 0; padding: 0; color: #dfece5; font-size: 12.5px; line-height: 1.4; font-weight: 600; letter-spacing: .02em; }
-      .dac-section-meta { color: #7f9188; font-size: 11px; white-space: nowrap; }
-      .dac-payg-note { display: flex; align-items: flex-start; gap: 8px; padding: 10px 11px; border: 1px solid rgba(157, 179, 169, .11); border-radius: 10px; background: rgba(255, 255, 255, .022); color: #98a9a0; font-size: 12px; line-height: 1.55; }
-      .dac-payg-note svg { flex: none; margin-top: 2px; color: #82bda4; }
-      .dac-loading-row { display: flex; align-items: center; gap: 9px; padding: 12px 2px; color: #99aaa1; font-size: 12px; }
-      .dac-spinner { width: 13px; height: 13px; flex: none; border: 1.7px solid rgba(143, 180, 164, .25); border-top-color: #81d6b6; border-radius: 50%; animation: dac-spin .8s linear infinite; }
-      .dac-usage-error { display: flex; align-items: flex-start; gap: 9px; padding: 11px 12px; border: 1px solid rgba(236, 185, 117, .15); border-radius: 11px; background: rgba(221, 160, 77, .065); color: #e3c593; font-size: 12px; line-height: 1.55; }
-      .dac-usage-error svg { flex: none; margin-top: 2px; }
-      .dac-usage-grid { display: grid; gap: 8px; }
-      .dac-usage-card {
-        --dac-accent: #78dcb9;
-        padding: 11px 12px 10px;
-        border: 1px solid rgba(154, 181, 168, .10);
-        border-radius: 12px;
-        background: linear-gradient(150deg, rgba(255, 255, 255, .033), rgba(255, 255, 255, .014));
-        min-width: 0;
+
+      .dac-models { display: block; }
+      .dac-model {
+        padding: 9px 0 10px;
+        border: 0;
+        border-top: 1px solid rgba(15, 17, 21, .06);
+        border-radius: 0;
+        background: none;
       }
-      .dac-usage-rolling { padding: 13px 14px 11px; background: radial-gradient(100% 160% at 0% 0%, rgba(88, 194, 152, .075), transparent 55%), rgba(255, 255, 255, .018); }
-      .dac-usage-card.dac-tone-warn { --dac-accent: #e8bb73; }
-      .dac-usage-card.dac-tone-danger { --dac-accent: #ff9696; }
-      .dac-usage-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-      .dac-usage-label { color: #b4c7bd; font-size: 12px; font-weight: 550; }
-      .dac-usage-rolling .dac-usage-label { color: #d5e6dd; }
-      .dac-usage-percent { color: var(--dac-accent); font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; font-size: 18px; font-weight: 650; line-height: 1.2; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-      .dac-usage-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
-      .dac-usage-pair .dac-usage-percent { font-size: 15px; }
-      .dac-progress { height: 5px; margin: 8px 0 9px; overflow: hidden; border-radius: 99px; background: rgba(255, 255, 255, .075); }
-      .dac-usage-rolling .dac-progress { height: 6px; margin: 10px 0 10px; }
-      .dac-progress-fill { height: 100%; min-width: 0; border-radius: inherit; background: var(--dac-accent); box-shadow: 0 0 10px color-mix(in srgb, var(--dac-accent) 28%, transparent); transition: width .35s ease; }
-      .dac-usage-foot { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; color: #8ea099; font-size: 11px; line-height: 1.45; font-variant-numeric: tabular-nums; }
-      .dac-usage-rolling .dac-usage-foot { font-size: 11.5px; }
-      .dac-usage-money { color: #9fb1a8; }
-      .dac-usage-money b { display: inline-block; margin: 0 1px; color: #d7e9df; font-weight: 600; }
-      .dac-reset { color: #7e9188; white-space: nowrap; }
-      .dac-quota-note { margin: 9px 1px 0; color: #7d9087; font-size: 10.5px; line-height: 1.6; }
-      .dac-models { display: grid; gap: 8px; }
-      .dac-model { padding: 11px 12px 10px; border: 1px solid rgba(153, 179, 167, .095); border-radius: 12px; background: rgba(255, 255, 255, .022); }
+      .dac-model:first-child { padding-top: 2px; border-top: 0; }
+      .dac-model:last-child { padding-bottom: 2px; }
       .dac-model-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
       .dac-model-name-wrap { min-width: 0; }
-      .dac-model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e0ede6; font-size: 12.5px; font-weight: 600; line-height: 1.4; }
-      .dac-model-id { margin-top: 2px; color: #7f9389; font: 10.5px/1.4 "Cascadia Mono", "SFMono-Regular", Consolas, monospace; }
-      .dac-model-amount { flex: none; color: #a9ebd0; font-size: 14px; font-weight: 600; line-height: 1.35; font-variant-numeric: tabular-nums; white-space: nowrap; }
-      .dac-model-unpriced .dac-model-amount { color: #e2bd87; font-size: 12px; font-weight: 550; padding-top: 1px; }
-      .dac-model-tokens { margin-top: 8px; color: #a3b6ac; font-size: 11.5px; line-height: 1.55; font-variant-numeric: tabular-nums; }
-      .dac-model-rate { margin-top: 3px; color: #81948b; font-size: 10.5px; line-height: 1.6; font-variant-numeric: tabular-nums; }
-      .dac-model-factor { display: inline-block; margin-top: 7px; padding: 2px 7px; border-radius: 6px; color: #e6c286; background: rgba(222, 174, 103, .085); font-size: 10.5px; line-height: 1.55; }
-      .dac-model-warning { margin-top: 7px; color: #dfbb85; font-size: 10.5px; line-height: 1.55; }
-      .dac-empty { padding: 13px 12px; border: 1px dashed rgba(153, 178, 167, .16); border-radius: 11px; color: #899d93; font-size: 12px; line-height: 1.65; text-align: center; }
-      .dac-disclaimer { margin: 10px 1px 0; color: #7d9087; font-size: 10.5px; line-height: 1.6; }
-      .dac-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 12px; flex: none; padding: 11px 21px 13px; border-top: 1px solid rgba(153, 178, 167, .095); background: rgba(10, 13, 12, .22); color: #7f9289; font-size: 10.5px; }
-      .dac-sources { display: flex; align-items: center; gap: 7px; }
-      .dac-sources a { display: inline-flex; align-items: center; gap: 3px; color: #9eb8aa; text-decoration: none; transition: color .15s ease; }
-      .dac-sources a:hover { color: #c6efdd; text-decoration: underline; text-underline-offset: 2px; }
-      .dac-sources a:focus-visible { outline: 2px solid #79dfb8; outline-offset: 2px; border-radius: 3px; }
-      .dac-sep { opacity: .4; }
-      .dac-price-time { margin-left: auto; color: #768a80; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      .dac-model-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: #0f1115;
+        font-size: 13px;
+        line-height: 20px;
+        font-weight: 500;
+      }
+      .dac-model-id {
+        margin-top: 1px;
+        color: #6c7179;
+        font: 11px/16px "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+        overflow-wrap: anywhere;
+      }
+      .dac-model-amount {
+        flex: none;
+        color: #0f1115;
+        font-size: 13px;
+        line-height: 20px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .dac-model-unpriced .dac-model-amount { color: #8c5917; font-size: 12.5px; font-weight: 500; }
+      .dac-model-tokens {
+        margin-top: 5px;
+        color: #61666b;
+        font-size: 12px;
+        line-height: 18px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dac-model-rate {
+        margin-top: 1px;
+        color: #6c7179;
+        font-size: 11.5px;
+        line-height: 17px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dac-model-factor {
+        display: inline-block;
+        margin-top: 5px;
+        padding: 0 6px;
+        border-radius: 6px;
+        background: rgba(188, 120, 24, .09);
+        color: #805315;
+        font-size: 11.5px;
+        line-height: 18px;
+      }
+      .dac-model-warning { margin-top: 5px; color: #8c5917; font-size: 11.5px; line-height: 17px; }
+      .dac-empty {
+        padding: 8px 0 4px;
+        border: 0;
+        border-radius: 0;
+        color: #6c7179;
+        font-size: 12.5px;
+        line-height: 1.6;
+        text-align: left;
+      }
+      .dac-disclaimer { margin: 8px 0 0; color: #6c7179; font-size: 11.5px; line-height: 1.55; }
+
+      .dac-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        flex: none;
+        gap: 4px 12px;
+        padding: 9px 16px 11px;
+        border-top: 1px solid rgba(15, 17, 21, .075);
+        background: transparent;
+        color: #6c7179;
+        font-size: 11.5px;
+        line-height: 18px;
+      }
+      .dac-sources { display: flex; align-items: center; gap: 6px; }
+      .dac-sources a {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        color: #3f66c4;
+        text-decoration: none;
+        transition: color .12s ease;
+      }
+      .dac-sources a:hover { color: #2f54b3; text-decoration: underline; text-underline-offset: 2px; }
+      .dac-sources a:focus-visible { outline: 2px solid #4176e6; outline-offset: 2px; border-radius: 3px; }
+      .dac-sep { opacity: .45; }
+      .dac-price-time { margin-left: auto; color: #6c7179; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+      /* DSH marks its resolved dark theme on <body>; the portal follows it live. */
+      body[data-ds-dark-theme] .dac-trigger {
+        color: #b1b6bd;
+        background: rgba(255, 255, 255, .06);
+      }
+      body[data-ds-dark-theme] .dac-trigger:hover,
+      body[data-ds-dark-theme] .dac-trigger[aria-expanded="true"] {
+        color: #f9fafb;
+        background: rgba(255, 255, 255, .11);
+      }
+      body[data-ds-dark-theme] .dac-trigger:active { background: rgba(255, 255, 255, .15); }
+      body[data-ds-dark-theme] .dac-trigger:focus-visible { outline-color: #7aaaff; }
+      body[data-ds-dark-theme] .dac-layer { color: #f9fafb; }
+      body[data-ds-dark-theme] .dac-panel {
+        color: #f9fafb;
+        background: rgba(48, 49, 54, .82);
+        box-shadow: rgba(255, 255, 255, .16) 0 0 0 .5px, rgba(0, 0, 0, .16) 0 3px 8px 0, rgba(0, 0, 0, .28) 0 12px 32px 0;
+      }
+      body[data-ds-dark-theme] .dac-title,
+      body[data-ds-dark-theme] .dac-total,
+      body[data-ds-dark-theme] .dac-usage-label,
+      body[data-ds-dark-theme] .dac-usage-percent,
+      body[data-ds-dark-theme] .dac-usage-money b,
+      body[data-ds-dark-theme] .dac-model-name,
+      body[data-ds-dark-theme] .dac-model-amount { color: #f9fafb; }
+      body[data-ds-dark-theme] .dac-subtitle,
+      body[data-ds-dark-theme] .dac-hero-meta,
+      body[data-ds-dark-theme] .dac-section-meta,
+      body[data-ds-dark-theme] .dac-usage-foot,
+      body[data-ds-dark-theme] .dac-reset,
+      body[data-ds-dark-theme] .dac-model-id,
+      body[data-ds-dark-theme] .dac-model-rate,
+      body[data-ds-dark-theme] .dac-empty,
+      body[data-ds-dark-theme] .dac-disclaimer,
+      body[data-ds-dark-theme] .dac-foot,
+      body[data-ds-dark-theme] .dac-price-time { color: #9da2a9; }
+      body[data-ds-dark-theme] .dac-eyebrow,
+      body[data-ds-dark-theme] .dac-section-title,
+      body[data-ds-dark-theme] .dac-usage-money,
+      body[data-ds-dark-theme] .dac-model-tokens,
+      body[data-ds-dark-theme] .dac-quota-note { color: #c5c9ce; }
+      body[data-ds-dark-theme] .dac-icon-button { color: #9da2a9; }
+      body[data-ds-dark-theme] .dac-icon-button:hover:not(:disabled) {
+        color: #f9fafb;
+        background: rgba(255, 255, 255, .08);
+      }
+      body[data-ds-dark-theme] .dac-icon-button:active:not(:disabled) { background: rgba(255, 255, 255, .13); }
+      body[data-ds-dark-theme] .dac-icon-button:focus-visible { outline-color: #7aaaff; }
+      body[data-ds-dark-theme] .dac-body { scrollbar-color: rgba(255, 255, 255, .22) transparent; }
+      body[data-ds-dark-theme] .dac-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .2); background-clip: padding-box; }
+      body[data-ds-dark-theme] .dac-badge {
+        color: #c5c9ce;
+        background: rgba(255, 255, 255, .075);
+      }
+      body[data-ds-dark-theme] .dac-badge-dot { background: #7aaaff; }
+      body[data-ds-dark-theme] .dac-badge-loading { color: #b1b6bd; }
+      body[data-ds-dark-theme] .dac-badge-loading .dac-badge-dot { background: #9da2a9; }
+      body[data-ds-dark-theme] .dac-badge-warn { color: #f0c477; background: rgba(232, 162, 60, .14); }
+      body[data-ds-dark-theme] .dac-badge-warn .dac-badge-dot { background: #f0b25a; }
+      body[data-ds-dark-theme] .dac-badge-danger { color: #ffa1a1; background: rgba(244, 110, 110, .15); }
+      body[data-ds-dark-theme] .dac-badge-danger .dac-badge-dot { background: #ff8c8c; }
+      body[data-ds-dark-theme] .dac-plans { background: rgba(255, 255, 255, .075); }
+      body[data-ds-dark-theme] .dac-plan { color: #b1b6bd; }
+      body[data-ds-dark-theme] .dac-plan:hover { color: #f9fafb; background: rgba(255, 255, 255, .05); }
+      body[data-ds-dark-theme] .dac-plan:focus-visible { outline-color: #7aaaff; }
+      body[data-ds-dark-theme] .dac-plan-active,
+      body[data-ds-dark-theme] .dac-plan-active:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, .17);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, .32), 0 0 0 .5px rgba(255, 255, 255, .09);
+      }
+      body[data-ds-dark-theme] .dac-alert,
+      body[data-ds-dark-theme] .dac-usage-error { color: #f0c477; background: rgba(232, 162, 60, .14); }
+      body[data-ds-dark-theme] .dac-alert svg,
+      body[data-ds-dark-theme] .dac-usage-error svg { color: #e6b15a; }
+      body[data-ds-dark-theme] .dac-section { border-bottom-color: rgba(255, 255, 255, .1); }
+      body[data-ds-dark-theme] .dac-payg-note { color: #c5c9ce; background: rgba(255, 255, 255, .06); }
+      body[data-ds-dark-theme] .dac-payg-note svg { color: #9da2a9; }
+      body[data-ds-dark-theme] .dac-loading-row { color: #c5c9ce; }
+      body[data-ds-dark-theme] .dac-spinner { border-color: rgba(255, 255, 255, .18); border-top-color: #7aaaff; }
+      body[data-ds-dark-theme] .dac-usage-card {
+        --dac-accent: #7aaaff;
+        border-top-color: rgba(255, 255, 255, .1);
+      }
+      body[data-ds-dark-theme] .dac-usage-card.dac-tone-warn { --dac-accent: #e6aa5c; }
+      body[data-ds-dark-theme] .dac-usage-card.dac-tone-danger { --dac-accent: #ff8f8f; }
+      body[data-ds-dark-theme] .dac-tone-warn .dac-usage-percent { color: #f0b866; }
+      body[data-ds-dark-theme] .dac-tone-danger .dac-usage-percent { color: #ff9b9b; }
+      body[data-ds-dark-theme] .dac-progress { background: rgba(255, 255, 255, .12); }
+      body[data-ds-dark-theme] .dac-model { border-top-color: rgba(255, 255, 255, .1); }
+      body[data-ds-dark-theme] .dac-model-unpriced .dac-model-amount { color: #f0b866; }
+      body[data-ds-dark-theme] .dac-model-factor { color: #f0c477; background: rgba(232, 162, 60, .14); }
+      body[data-ds-dark-theme] .dac-model-warning { color: #f0b866; }
+      body[data-ds-dark-theme] .dac-foot { border-top-color: rgba(255, 255, 255, .1); }
+      body[data-ds-dark-theme] .dac-sources a { color: #8db4ff; }
+      body[data-ds-dark-theme] .dac-sources a:hover { color: #b1ccff; }
+      body[data-ds-dark-theme] .dac-sources a:focus-visible { outline-color: #7aaaff; }
+
       @media (max-width: 520px) {
         .dac-trigger-sub { display: none; }
-        .dac-backdrop { align-items: flex-end; padding: 12px 8px 16px; }
-        .dac-panel { width: calc(100vw - 16px); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); border-radius: 17px; }
-        .dac-head { padding: 16px 15px 12px 17px; }
-        .dac-body { padding: 0 16px 4px; }
-        .dac-foot { padding: 10px 17px 12px; }
-        .dac-total { font-size: 33px; }
-        .dac-usage-foot { font-size: 10.5px; }
-        .dac-usage-pair .dac-reset { font-size: 10px; }
-        .dac-badge { margin-top: 20px; }
+        .dac-panel { transform-origin: bottom center; }
+        .dac-head { padding: 11px 8px 7px 14px; }
+        .dac-body { padding: 0 14px 2px; }
+        .dac-foot { padding: 8px 14px 10px; }
+        .dac-total { font-size: 25px; line-height: 31px; }
       }
       @media (max-width: 360px) {
-        .dac-usage-pair { grid-template-columns: 1fr; }
-        .dac-subtitle { max-width: 210px; }
+        .dac-plan { padding: 0 1px; font-size: 11.5px; }
+        .dac-subtitle { max-width: 220px; }
       }
       @media (prefers-reduced-motion: reduce) {
         .dac-panel, .dac-trigger, .dac-plan, .dac-icon-button, .dac-progress-fill { animation: none; transition: none; }
         .dac-rotate, .dac-spinner, .dac-badge-loading .dac-badge-dot { animation: none; }
       }
+
     `
 
     function mountStyles() {

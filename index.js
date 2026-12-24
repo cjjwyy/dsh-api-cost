@@ -32,9 +32,9 @@ function createSnapshotHandler(official) {
   }
 }
 
-export function apply(ctx, _config = {}) {
+export function apply(ctx, config = {}) {
   ctx.effect(() => registerProjection(ctx), 'dsh-api-cost: session projection')
-  const official = createOfficialClient({ ctx })
+  const official = createOfficialClient({ ctx, goRoutes: config.goRoutes, catalogRoutes: config.catalogRoutes })
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: SNAPSHOT_PATH,

@@ -36,6 +36,8 @@ test('only settled assistant usage is counted, once per final message', () => {
     cacheReadTokens: 5000,
     cacheWriteTokens: 0,
     responses: 1,
+    minPromptTokens: 5100,
+    maxPromptTokens: 5100,
   }])
   assert.equal(start.requests, 0, 'previous state is not mutated')
   assert.equal(StateSchema.parse(one).requests, 1)
@@ -55,10 +57,13 @@ test('aggregates same model and UTC hour, splitting other hours and models', () 
   assert.deepEqual(state.buckets[0], {
     provider: 'opencode-go', model: 'deepseek-v4.1-flash', hour: Date.UTC(2026, 11, 24, 2),
     inputTokens: 30, outputTokens: 3, cacheReadTokens: 300, cacheWriteTokens: 7, responses: 2,
+    minPromptTokens: 117, maxPromptTokens: 220,
   })
   assert.equal(state.buckets[1].hour, Date.UTC(2026, 11, 24, 3))
   assert.equal(state.buckets[2].provider, 'another-provider')
   assert.equal(state.buckets[2].model, 'another-model')
+  assert.equal(state.buckets[2].minPromptTokens, 440)
+  assert.equal(state.buckets[2].maxPromptTokens, 440)
   assert.deepEqual(state.last, { provider: 'another-provider', model: 'another-model' })
 })
 
