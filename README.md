@@ -1,6 +1,6 @@
 # dsh-api-cost
 
-在 DeepSeek Harness（DSH）输入区底栏、速度 / 用量 / 上下文占用旁边，显示本轮对话的美元牌价估算。OpenCode Go 使用实时官方价目并显示官方订阅额度；DSH 内置的其他 pi-ai 供应商，按随 DSH 版本提供的 pi-ai 官方目录牌价估算。
+在 DeepSeek Harness（DSH）输入区底栏、速度 / 用量 / 上下文占用旁边，显示本轮对话的美元牌价估算。OpenCode Go 使用实时官方价目并显示官方订阅额度；DSH 内置的其他 pi-ai 供应商，以及原生 DeepSeek Account / DeepSeek API 路由，按随 DSH 版本提供的官方目录牌价估算。
 
 ![费用与额度面板](docs/preview.png)
 
@@ -9,7 +9,7 @@
 ## 功能
 
 - **底栏实时估算**：汇总本轮已结算响应的美元牌价，包括输入、输出、缓存读、缓存写。OpenCode Go 订阅模式还会显示 5 小时最小计费窗口的折合已用额度 / 总额度；窄屏（≤ 520 px）底栏只保留金额，额度与明细看面板。
-- **多供应商牌价**：覆盖 DSH 实际作为对话模型提供的 42 个 pi-ai 供应商、1,699 个 chat 模型，包括 OpenAI、Anthropic、Google、Amazon Bedrock、OpenRouter、DeepSeek、Moonshot、通义千问、MiniMax、xAI、Groq、Mistral 等。Go 使用实时官方价目；其余供应商使用随 DSH 版本打包的 pi-ai 官方目录快照估算，不需要这些供应商的密钥。
+- **多供应商牌价**：覆盖 DSH 实际作为对话模型提供的 42 个 pi-ai 供应商、1,699 个 chat 模型，包括 OpenAI、Anthropic、Google、Amazon Bedrock、OpenRouter、DeepSeek、Moonshot、通义千问、MiniMax、xAI、Groq、Mistral 等。Go 使用实时官方价目；其余供应商使用随 DSH 版本打包的 pi-ai 官方目录快照估算，不需要这些供应商的密钥。DSH 原生的 `deepseek-account` 与 `deepseek-official` 路由自动按目录中的 `deepseek` API 牌价计价，无需配置。
 - **按响应计价**：按模型、供应商与响应时段的 token 用量、单价、缓存读写、阶梯价和适用倍率计算；不能唯一确定的价格不猜值。
 - **明细与口径**：逐模型显示 token、响应数、目录或官方单价、阶梯档位、高峰倍率、估算金额及未计价原因。
 - **官方订阅用量**：通过 OpenCode 官方用量接口读取账户 5 小时、每周、每月已用比例与重置时间；只对 Go 订阅计算折合额度。
@@ -33,7 +33,7 @@ Go 计费规则见 [OpenCode 官方文档](https://opencode.ai/docs/console/go/)
 ### API 费用估算
 
 1. DSH 的 `assistant/message` 投影只读取已结算响应的 usage，不读取流式增量，因此一次模型响应只计一次。服务端按 `provider + model + UTC 整点小时` 聚合，并保留每一步的响应数与提示 token 的最小 / 最大值，存入会话投影 `apiCost`。
-2. 供应商路由决定计价身份：Go 本身及其声明别名使用实时官方价目；内置目录的供应商各用自己的目录；配置 `catalogRoutes` 的自定义 route 可映射到目录供应商。未映射的 route 不猜测价格。
+2. 供应商路由决定计价身份：Go 本身及其声明别名使用实时官方价目；内置目录的供应商各用自己的目录；DSH 原生 DeepSeek 路由名与目录所有者不同，插件内置把 `deepseek-account`（DeepSeek Account）与 `deepseek-official`（DeepSeek API）映射到 `deepseek` 的官方 API 牌价，当前可计价 `deepseek-flash` 和 `deepseek-v4-pro`；配置 `catalogRoutes` 的自定义 route 可映射到目录供应商。未映射的 route 不猜测价格。
 3. 金额以美元计，单价为每百万 token：
 
    `(输入 token × 输入单价 + 输出 token × 输出单价 + 缓存读 token × 缓存读单价 + 缓存写 token × 缓存写单价) ÷ 1,000,000 × 适用倍率`
@@ -44,6 +44,8 @@ Go 计费规则见 [OpenCode 官方文档](https://opencode.ai/docs/console/go/)
 
    目录本身是上游随包发布的静态快照：促销价、供应商对特定路由的加价、模型改名或尚未同步的新模型可能与供应商账单不同。
 7. 这是**牌价估算**，不含积分抵扣、赠送额度、额外折扣、最低消费或实际账单调整。切换套餐不改变 API 牌价估算；只有 Go 的订阅额度随所选套餐换算。
+
+DeepSeek Account 路由的识别不读取 API Key，也不查询 DeepSeek 账户余额、订阅或实际账单；它只把 DSH 记录的本轮 token 用量乘以目录中的 DeepSeek API 牌价。模型不在该目录中时仍标记未计价。
 
 ### 订阅额度换算
 
@@ -184,7 +186,7 @@ node scripts/generate-catalog.mjs <path-to-pi-ai-package>
 
 - 只有 OpenCode Go 使用实时在线官方价目与订阅用量；其他供应商使用随插件打包的 DSH pi-ai 官方目录快照，不实时抓取各厂商 API，不查询其他供应商的订阅或余额，也不验证自定义中转站的真实模型或加价。
 - DSH 的 usage 只含文本 / 缓存的持久 token 计数。目录只收录 DSH 实际作为 chat 提供的模型；纯图片生成、分类等非对话条目不在计价范围。chat 模型可能存在的图片输出、按图计费、搜索工具等额外收费维度不虚构估算，结果仅为可获得的 token 牌价估算。
-- 自定义 route 只有在 `catalogRoutes` 明确映射到一个目录供应商时才计价；映射后的模型 ID 必须存在，或者通过值对象的 `models` 映射到存在的 ID。
+- 自定义 route 只有在 `catalogRoutes` 明确映射到一个目录供应商时才计价（内置 Go 与 DeepSeek 原生路由无需配置）；映射后的模型 ID 必须存在，或者通过值对象的 `models` 映射到存在的 ID。
 - 目录中未知字段、未知倍率条件、负数或非数字用量、跨阶梯的聚合桶按未计价处理；官方 Go 接口结构或倍率规则变化时倾向标记不可用，不继续给出误导性数字。
 - 订阅已用额度、重置时间以官方接口为准；套餐选择是本地偏好，不会修改账户设置或触发计费。
 

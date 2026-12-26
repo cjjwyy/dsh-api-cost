@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { CATALOG, CATALOG_META } from '../lib/catalog.generated.js'
 import { createOfficialClient } from '../lib/official.js'
-import { buildRoutes, calculateBucket, catalogProviders, normalizeCatalogRoutes, resolveModel } from '../lib/pricing.js'
+import { buildRoutes, calculateBucket, calculateTotal, catalogProviders, normalizeCatalogRoutes, resolveModel } from '../lib/pricing.js'
 
 test('embedded pi-ai catalog covers only DSH-served chat models with sorted tier pricing', () => {
   assert.equal(CATALOG_META.source, '@earendil-works/pi-ai')
@@ -85,11 +85,37 @@ test('embedded chat catalog prices real OpenAI, Anthropic and DeepSeek entries, 
   assert.ok(Math.abs(calculateBucket(CATALOG.deepseek['deepseek-v4-pro'], { inputTokens: 1_000_000 }).amount - 1.32) < 1e-12)
 })
 
+test('DSH native DeepSeek routes use the bundled DeepSeek API catalog prices', () => {
+  const routes = buildRoutes()
+  assert.equal(routes['deepseek-account'], 'deepseek')
+  assert.equal(routes['deepseek-official'], 'deepseek')
+  assert.equal(routes.deepseek, 'deepseek')
+  const pricing = { routes, providers: catalogProviders() }
+  const bucket = (provider, model) => ({
+    provider, model, hour: 0,
+    inputTokens: 1_000_000, outputTokens: 100_000, cacheReadTokens: 1_000_000, cacheWriteTokens: 0,
+  })
+  const total = calculateTotal(pricing, [
+    bucket('deepseek-account', 'deepseek-flash'),
+    bucket('deepseek-official', 'deepseek-v4-pro'),
+    bucket('deepseek-account', 'unlisted-model'),
+  ])
+  // Flash: $0.30 input + $0.12 output + $0.006 cache read.
+  // Pro:   $1.32 input + $0.396 output + $0.044 cache read.
+  assert.ok(Math.abs(total.byModel['deepseek-account/deepseek-flash'].amount - 0.426) < 1e-12)
+  assert.ok(Math.abs(total.byModel['deepseek-official/deepseek-v4-pro'].amount - 1.76) < 1e-12)
+  assert.ok(Math.abs(total.amount - 2.186) < 1e-12)
+  assert.equal(total.unpricedBuckets, 1)
+  assert.equal(total.byModel['deepseek-account/unlisted-model'].reason, 'missing_model')
+})
+
 test('custom pi-ai routes map to catalog owners and optional catalog model ids without overriding built-ins', () => {
   const custom = {
     relay: 'openrouter',
     bedrock: { provider: 'amazon-bedrock', models: { 'local-nova': 'amazon.nova-pro-v1:0' } },
     openai: 'anthropic',
+    'deepseek-account': 'openai',
+    'deepseek-official': 'openrouter',
     'opencode-go-new': 'openai',
     broken: 'not-a-catalog-provider',
     __proto__: 'openai',
@@ -103,6 +129,8 @@ test('custom pi-ai routes map to catalog owners and optional catalog model ids w
   assert.equal(routes.relay, 'openrouter')
   assert.equal(routes.bedrock, 'amazon-bedrock')
   assert.equal(routes.openai, 'openai')
+  assert.equal(routes['deepseek-account'], 'deepseek')
+  assert.equal(routes['deepseek-official'], 'deepseek')
   assert.equal(routes['opencode-go-new'], 'opencode-go')
   const pricing = { routes, routeModels: normalized.models, providers: catalogProviders() }
   assert.equal(resolveModel(pricing, 'relay', 'anthropic/claude-sonnet-4.5').id, 'anthropic/claude-sonnet-4.5')

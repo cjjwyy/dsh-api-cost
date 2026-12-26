@@ -1,6 +1,6 @@
 {
   "name": "dsh-api-cost",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DeepSeek Harness plugin: official Go pricing plus DSH pi-ai catalog estimates for other providers, with subscription quota in the composer dock.",
   "repository": {
     "type": "git",
