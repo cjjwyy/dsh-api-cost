@@ -2,9 +2,7 @@
 
 在 DeepSeek Harness（DSH）输入区底栏、速度 / 用量 / 上下文占用旁边，显示本轮对话的美元牌价估算。OpenCode Go 使用实时官方价目并显示官方订阅额度；DSH 内置的其他 pi-ai 供应商，以及原生 DeepSeek Account / DeepSeek API 路由，按随 DSH 版本提供的官方目录牌价估算。
 
-![费用与额度面板](docs/preview.png)
-
-<sub>浅色主题实机预览；另见 [暗色主题](docs/preview-dark.png)、[移动端 390 × 844](docs/preview-mobile.png)。</sub>
+> 截图与隐私：本仓库不发布真实界面截图。预览画面可能包含会话标题、工作区路径、账户用量等个人数据，因此 README 仅保留文字说明，也不接受包含真实宿主信息的截图贡献。
 
 ## 功能
 
@@ -169,7 +167,6 @@ dsh-api-cost/
 │  └─ http.js                     # 同源回环校验与 JSON 响应
 ├─ scripts/generate-catalog.mjs   # 维护工具：从安装包重新生成静态目录
 ├─ test/                          # node:test 逻辑、目录与官方客户端测试
-├─ docs/                          # 实机截图
 ├─ THIRD_PARTY_NOTICES.md         # pi-ai 目录来源与 MIT 许可文本
 └─ LICENSE
 ```
@@ -193,3 +190,5 @@ node scripts/generate-catalog.mjs <path-to-pi-ai-package>
 ## License
 
 [MIT](LICENSE)。pi-ai 目录数据的第三方许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+如需展示界面，请使用独立测试环境与合成数据重新绘制示意图，并检查图中文字、标签、文件名、时间、用量和窗口边缘，避免带入真实会话或账户信息。
